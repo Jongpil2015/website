@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AI 가위바위보 게임</title>
+<style>
+  :root{
+    --bg:#0b0f14; --card:#121826; --ink:#e8eef6; --accent:#6c55f9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,Segoe UI,Apple SD Gothic Neo,Malgun Gothic,sans-serif}
+  .wrap{max-width:980px;margin:24px auto;padding:0 16px}
+  header{display:flex;align-items:center;gap:14px;margin-bottom:10px}
+  .title{font-size:28px;font-weight:800;letter-spacing:.2px}
+  .icons{font-size:32px;display:flex;gap:10px}
+  .bar{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0 18px}
+  button{border:0;border-radius:12px;padding:10px 16px;font-weight:700;cursor:pointer}
+  .primary{background:var(--accent);color:#fff}
+  .ghost{background:#1d2235;color:#cfe}
+  .stage{position:relative;display:flex;justify-content:center;align-items:center;background:var(--card);border-radius:18px;box-shadow:0 10px 30px rgba(0,0,0,.35);padding:16px}
+  video{width:720px;max-width:100%;border-radius:12px;background:#000}
+  #fx{position:absolute;inset:0;pointer-events:none} /* 폭죽 캔버스 */
+  .panel{background:var(--card);border-radius:16px;margin-top:16px;padding:14px;box-shadow:0 8px 24px rgba(0,0,0,.25)}
+  .row{display:flex;gap:14px;flex-wrap:wrap}
+  .stat{flex:1;min-width:240px;background:#0f1422;border-radius:12px;padding:12px}
+  .stat h3{margin:0 0 8px;font-size:16px;opacity:.9}
+  .big{font-size:22px;font-weight:800}
+  .result{font-size:28px;font-weight:900}
+  .muted{opacity:.7;font-size:12px}
+  .right{margin-left:auto}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- 1. 상단 제목 + 아이콘 -->
+  <header>
+    <div class="title">AI 가위바위보</div>
+    <div class="icons" aria-hidden="true">✌️ ✊ ✋</div>
+  </header>
+
+  <!-- 2. 시작/중지 버튼 -->
+  <div class="bar">
+    <button id="btnStart" class="primary">게임 시작</button>
+    <button id="btnStop" class="ghost">게임 중지</button>
+    <div class="muted">※ HTTPS(또는 localhost)에서만 카메라 권한이 동작합니다.</div>
+  </div>
+
+  <!-- 3. 중앙 카메라 화면 -->
+  <div class="stage">
+    <video id="video" autoplay playsinline></video>
+    <canvas id="fx"></canvas> <!-- 폭죽 -->
+    <canvas id="grab" width="640" height="480" hidden></canvas> <!-- 캡처용 -->
+  </div>
+
+  <!-- 4. 인식/랜덤/결과 + 5. 누적 승무패 -->
+  <div class="panel">
+    <div class="row">
+      <div class="stat">
+        <h3>내 제스처 (AI 인식)</h3>
+        <div class="big" id="myMove">-</div>
+        <div class="muted" id="conf">신뢰도: -</div>
+      </div>
+      <div class="stat">
+        <h3>컴퓨터</h3>
+        <div class="big" id="cpuMove">-</div>
+      </div>
+      <div class="stat">
+        <h3>결과</h3>
+        <div class="result" id="roundResult">대기 중</div>
+      </div>
+    </div>
+
+    <div class="row" style="margin-top:12px">
+      <div class="stat" style="flex:1">
+        <h3>전적</h3>
+        <div class="big">
+          승: <span id="w">0</span> &nbsp;&nbsp;&nbsp;
+          무승부: <span id="d">0</span> &nbsp;&nbsp;&nbsp;
+          패: <span id="l">0</span>
+        </div>
+      </div>
+      <div class="right muted" id="tickInfo">다음 판까지 -</div>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ====== Roboflow 모델 URL (사용자 제공 엔드포인트) ====== */
+const MODEL_URL = "https://serverless.roboflow.com/rock-paper-scissors-7zj4d-qgzfn/1?api_key=DQGMi4SC1lQtJz2vtuyg";
+
+/* ====== 엘리먼트 ====== */
+const video = document.getElementById('video');
+const grab  = document.getElementById('grab');
+const gtx   = grab.getContext('2d');
+const fx    = document.getElementById('fx');  // 폭죽 캔버스
+const ftx   = fx.getContext('2d');
+
+const myMoveEl = document.getElementById('myMove');
+const cpuMoveEl= document.getElementById('cpuMove');
+const confEl   = document.getElementById('conf');
+const resultEl = document.getElementById('roundResult');
+const tickEl   = document.getElementById('tickInfo');
+
+const wEl = document.getElementById('w');
+const dEl = document.getElementById('d');
+const lEl = document.getElementById('l');
+
+let timer = null;         // 5초 주기 타이머
+let countdownId = null;   // 표시용 카운트다운
+let busy = false;         // API 요청 중복 방지
+const periodSec = 5;      // 7. 5초 간격
+
+/* ====== 카메라 시작/중지 ====== */
+async function startCamera(){
+  if(video.srcObject) return;
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({video:{width:640,height:480}, audio:false});
+    video.srcObject = stream;
+    resizeFx();
+  }catch(e){
+    alert("카메라 권한 필요: " + e.message + "\nHTTPS 또는 localhost에서 열어주세요.");
+  }
+}
+function stopCamera(){
+  if(video.srcObject){
+    video.srcObject.getTracks().forEach(t=>t.stop());
+    video.srcObject = null;
+  }
+}
+
+/* ====== 게임 로직 ====== */
+function startGame(){
+  if(timer) return;
+  startCamera().then(()=> {
+    scheduleRound();  // 즉시 카운트다운 시작
+    timer = setInterval(playRound, periodSec*1000);
+  });
+}
+function stopGame(){
+  clearInterval(timer); timer = null;
+  clearInterval(countdownId); countdownId = null;
+  tickEl.textContent = "게임 중";
+  stopCamera();
+}
+
+function scheduleRound(){
+  let t = periodSec;
+  tickEl.textContent = `다음 판까지 ${t}초`;
+  clearInterval(countdownId);
+  countdownId = setInterval(()=>{
+    t--;
+    tickEl.textContent = `다음 판까지 ${t}초`;
+    if(t<=0){ clearInterval(countdownId); }
+  },1000);
+}
+
+async function playRound(){
+  scheduleRound();
+  if(busy || !video.srcObject || !video.videoWidth) return;
+  busy = true;
+
+  // 1) 현재 프레임 캡처
+  grab.width = 640; grab.height = 480;
+  gtx.drawImage(video, 0, 0, grab.width, grab.height);
+  const b64 = grab.toDataURL('image/jpeg',0.9).split(',')[1];
+
+  // 2) Roboflow 분류
+  let my = null, conf = 0;
+  try{
+    const res = await fetch(MODEL_URL, {method:'POST', body:b64});
+    const js  = await res.json();
+    const p   = js.predictions && js.predictions[0];
+    if(p){ my = norm(p.class); conf = p.confidence||0; }
+  }catch(e){
+    console.error("API 오류:", e);
+  }
+  // 추론 실패 시 스킵
+  if(!my){ myMoveEl.textContent = "-"; confEl.textContent="신뢰도: -"; busy=false; return; }
+
+  // 3) 컴퓨터 랜덤
+  const cpu = ["가위","바위","보"][Math.floor(Math.random()*3)];
+
+  // 4) 승패 판정
+  const outcome = judge(my, cpu); // "승" | "무승부" | "패"
+
+  // 5) UI 반영
+  myMoveEl.textContent  = my + " " + emoji(my);
+  confEl.textContent    = "신뢰도: " + (conf*100).toFixed(1) + "%";
+  cpuMoveEl.textContent = cpu + " " + emoji(cpu);
+  resultEl.textContent  = outcome;
+
+  // 6) 전적 업데이트 + 승리 폭죽
+  if(outcome==="승"){ wEl.textContent = (+wEl.textContent)+1; fireworks(); }
+  else if(outcome==="무승부"){ dEl.textContent = (+dEl.textContent)+1; }
+  else { lEl.textContent = (+lEl.textContent)+1; }
+
+  busy = false;
+}
+
+/* ====== 도우미 ====== */
+function norm(s=""){
+  s = s.toLowerCase();
+  if(s.includes("scissor")) return "가위";
+  if(s.includes("rock"))    return "바위";
+  if(s.includes("paper"))   return "보";
+  return s;
+}
+function emoji(k){
+  if(k==="가위") return "✌️";
+  if(k==="바위") return "✊";
+  if(k==="보")   return "✋";
+  return "🤖";
+}
+function judge(me, cpu){
+  if(me===cpu) return "무승부";
+  if((me==="가위"&&cpu==="보")||(me==="바위"&&cpu==="가위")||(me==="보"&&cpu==="바위"))
+    return "승";
+  return "패";
+}
+
+/* ====== 폭죽(간단 파티클) ====== */
+let particles=[];
+function resizeFx(){
+  const rect = video.getBoundingClientRect();
+  fx.width = rect.width; fx.height = rect.height;
+}
+window.addEventListener('resize', resizeFx);
+
+function fireworks(){
+  resizeFx();
+  // 여러 발 생성
+  for(let i=0;i<5;i++){
+    spawnBurst(fx.width*0.5 + rand(-80,80), fx.height*0.4 + rand(-40,40));
+  }
+  // 1.5초 동안 애니메이션
+  const end = performance.now()+1500;
+  requestAnimationFrame(function animate(ts){
+    ftx.clearRect(0,0,fx.width,fx.height);
+    stepParticles();
+    drawParticles();
+    if(ts<end) requestAnimationFrame(animate);
+    else particles = [];
+  });
+}
+function spawnBurst(x,y){
+  const n = 80;
+  for(let i=0;i<n;i++){
+    const a = Math.random()*Math.PI*2;
+    const sp= 2+Math.random()*3;
+    particles.push({
+      x,y, vx:Math.cos(a)*sp, vy:Math.sin(a)*sp,
+      life:40+Math.random()*20, age:0,
+      r:2+Math.random()*2, hue:Math.floor(Math.random()*360)
+    });
+  }
+}
+function stepParticles(){
+  for(const p of particles){
+    p.x += p.vx; p.y += p.vy;
+    p.vy += 0.03; // gravity
+    p.age++;
+  }
+  particles = particles.filter(p=>p.age<p.life);
+}
+function drawParticles(){
+  for(const p of particles){
+    const alpha = 1 - p.age/p.life;
+    ftx.fillStyle = `hsla(${p.hue} 90% 60% / ${alpha})`;
+    ftx.beginPath();
+    ftx.arc(p.x, p.y, p.r, 0, Math.PI*2);
+    ftx.fill();
+  }
+}
+function rand(a,b){ return a + Math.random()*(b-a); }
+
+/* ====== 버튼 이벤트 ====== */
+document.getElementById('btnStart').addEventListener('click', startGame);
+document.getElementById('btnStop').addEventListener('click',  ()=>{ stopGame(); });
+
+</script>
+</body>
+</html>
